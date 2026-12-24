@@ -148,67 +148,73 @@ app.post("/webhooks/stripe", async (req, res) => {
   res.send({ received: true });
 });
 
+const normalizeEmail = (value) =>
+  String(value ?? "")
+    .trim()
+    .toLowerCase();
+
 const BLOCKED_ACCOUNT_MESSAGE =
   "Your account has been blocked by an administrator.";
 
-const isUserBlocked = (user) => {
-  if (user?.isBlocked === true) {
-    return true;
+const verifyToken = async (req, res, next) => {
+  const authHeader = req.headers.authorization;
+
+  if (!authHeader) {
+    return res.status(401).send({ message: "Unauthorized" });
   }
 
-  if (user?.banned !== true) {
-    return false;
+  const token = authHeader.split(" ")[1];
+  if (!token) {
+    return res.status(401).send({ message: "Unauthorized" });
   }
 
-  if (!user.banExpires) {
-    return true;
+  let payload;
+  try {
+    ({ payload } = await jwtVerify(token, authJwks));
+  } catch (error) {
+    return res.status(401).send({ message: "Unauthorized" });
   }
 
-  const banExpiresAt = new Date(user.banExpires).getTime();
-  return !Number.isFinite(banExpiresAt) || banExpiresAt > Date.now();
+  const userId = payload.sub;
+  if (typeof userId !== "string" || !ObjectId.isValid(userId)) {
+    return res.status(401).send({ message: "Unauthorized" });
+  }
+
+  if (payload?.isBlocked === true || payload?.banned === true) {
+    return res.status(403).send({ message: BLOCKED_ACCOUNT_MESSAGE });
+  }
+
+  req.authPayload = payload;
+  req.user = {
+    id: userId,
+    email: normalizeEmail(payload?.email),
+    name: String(payload?.name ?? "").trim(),
+    role: String(payload?.role ?? "customer").trim().toLowerCase(),
+  };
+  next();
 };
 
-const verifyToken = async (req, res, next) => {
-  try {
-    const authorization = req.headers.authorization;
-    const match =
-      typeof authorization === "string" &&
-      authorization.match(/^Bearer\s+(\S+)$/i);
-    if (!match) {
-      res.status(401).send({ message: "Unauthorized" });
-      return;
-    }
+// Token এর ভিতর থেকে ইউজার বের করা 
+const verifyUser = (req, res, next) => {
+  const payload = req.authPayload;
+  const email = normalizeEmail(payload?.email);
 
-    let payload;
-    try {
-      ({ payload } = await jwtVerify(match[1], authJwks));
-    } catch {
-      res.status(401).send({ message: "Unauthorized" });
-      return;
-    }
-
-    const userId = payload.sub;
-    if (typeof userId !== "string" || !ObjectId.isValid(userId)) {
-      res.status(401).send({ message: "Unauthorized" });
-      return;
-    }
-
-    const user = await users.findOne({ _id: new ObjectId(userId) });
-    if (!user) {
-      res.status(401).send({ message: "Unauthorized" });
-      return;
-    }
-
-    if (isUserBlocked(user)) {
-      res.status(403).send({ message: BLOCKED_ACCOUNT_MESSAGE });
-      return;
-    }
-
-    req.user = user;
-    next();
-  } catch (error) {
-    next(error);
+  if (!email) {
+    return res.status(401).send({ message: "Unauthorized" });
   }
+
+  const userId = String(payload.sub ?? "");
+  if (payload?.isBlocked === true || payload?.banned === true) {
+    return res.status(403).send({ message: BLOCKED_ACCOUNT_MESSAGE });
+  }
+
+  req.user = {
+    id: userId,
+    email,
+    name: String(payload.name ?? "").trim(),
+    role: String(payload.role ?? "customer").trim().toLowerCase(),
+  };
+  return next();
 };
 
 const isCustomerRole = (role) => role === "customer" || role === "user";
@@ -237,7 +243,7 @@ const verifyCustomerOrAdmin = async (req, res, next) => {
   next();
 };
 
-const getAuthenticatedUserId = (user) => user._id.toString();
+const getAuthenticatedUserId = (user) => user.id;
 
 app.get("/users", verifyToken, verifyAdmin, async (req, res) => {
   const cursor = users.find({});
