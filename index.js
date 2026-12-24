@@ -246,6 +246,39 @@ app.get("/users", verifyToken, verifyAdmin, async (req, res) => {
   res.send(result);
 });
 
+app.patch("/users/:id/role", verifyToken, verifyAdmin, async (req, res) => {
+  const { id } = req.params;
+  const { role } = req.body ?? {};
+
+  if (
+    !ObjectId.isValid(id) ||
+    typeof role !== "string" ||
+    !["customer", "user", "admin"].includes(role.trim().toLowerCase())
+  ) {
+    res.status(400).send({ message: "A valid user ID and role are required." });
+    return;
+  }
+
+  const targetUserId = new ObjectId(id).toString();
+  if (targetUserId === getAuthenticatedUserId(req.user)) {
+    res.status(403).send({ message: "You cannot change your own role." });
+    return;
+  }
+
+  const targetUser = await users.findOne({ _id: new ObjectId(id) });
+  if (!targetUser) {
+    res.status(404).send({ message: "User not found." });
+    return;
+  }
+
+  await users.updateOne(
+    { _id: new ObjectId(id) },
+    { $set: { role: role.trim().toLowerCase() } },
+  );
+
+  res.send({ success: true, userId: targetUserId, role: role.trim().toLowerCase() });
+});
+
 app.patch("/users/:id/block", verifyToken, verifyAdmin, async (req, res) => {
   const { id } = req.params;
   const { isBlocked } = req.body ?? {};
@@ -486,9 +519,48 @@ app.post("/add-service", verifyToken, verifyAdmin, async (req, res) => {
 });
 
 app.get("/services", async (req, res) => {
-  const cursor = services.find({ status: "Active" });
-  const result = await cursor.toArray();
-  res.send(result);
+  const search =
+    typeof req.query.search === "string" ? req.query.search.trim() : "";
+  const category =
+    typeof req.query.category === "string" ? req.query.category.trim() : "";
+  const sort = typeof req.query.sort === "string" ? req.query.sort : "default";
+  const page = Math.max(1, Number(req.query.page) || 1);
+  const limit = Math.min(50, Math.max(1, Number(req.query.limit) || 12));
+
+  const query = { status: "Active" };
+  if (category && category.toLowerCase() !== "all") {
+    query.category = category;
+  }
+  if (search) {
+    query.$or = [
+      { serviceName: { $regex: search, $options: "i" } },
+      { description: { $regex: search, $options: "i" } },
+      { category: { $regex: search, $options: "i" } },
+    ];
+  }
+
+  const sortOption =
+    sort === "price-asc"
+      ? { price: 1 }
+      : sort === "price-desc"
+        ? { price: -1 }
+        : {};
+
+  const total = await services.countDocuments(query);
+  const items = await services
+    .find(query)
+    .sort(sortOption)
+    .skip((page - 1) * limit)
+    .limit(limit)
+    .toArray();
+
+  res.send({
+    items,
+    total,
+    page,
+    limit,
+    totalPages: Math.max(1, Math.ceil(total / limit)),
+  });
 });
 
 app.get("/admin/services", verifyToken, verifyAdmin, async (req, res) => {
@@ -816,7 +888,16 @@ app.patch(
     const id = req.params.id;
     const { status } = req.body ?? {};
 
-    if (!ObjectId.isValid(id) || !["Confirmed", "Cancelled"].includes(status)) {
+    if (
+      !ObjectId.isValid(id) ||
+      ![
+        "Confirmed",
+        "Cancelled",
+        "Approved",
+        "Completed",
+        "Paid",
+      ].includes(status)
+    ) {
       res.status(400).send({ message: "Invalid booking update" });
       return;
     }
@@ -832,23 +913,40 @@ app.patch(
         return;
       }
 
-      if (status === "Confirmed") {
-        if (booking.status !== "Pending") {
+      if (status === "Cancelled") {
+        if (
+          !["Pending", "Confirmed", "Approved", "Paid"].includes(
+            booking.status,
+          )
+        ) {
           res
             .status(400)
-            .send({ message: "Only pending appointments can be confirmed" });
+            .send({ message: "This appointment cannot be cancelled" });
           return;
         }
-        query.status = "Pending";
-      } else {
-        if (booking.status !== "Pending" && booking.status !== "Confirmed") {
-          res
-            .status(400)
-            .send({ message: "This appointment is already cancelled" });
-          return;
-        }
-        query.status = { $in: ["Pending", "Confirmed"] };
+        query.status = { $in: ["Pending", "Confirmed", "Approved", "Paid"] };
         fieldsToUpdate.cancelledBy = "admin";
+      } else if (status === "Completed") {
+        if (
+          !["Confirmed", "Approved", "Paid"].includes(booking.status)
+        ) {
+          res
+            .status(400)
+            .send({ message: "Only active appointments can be completed" });
+          return;
+        }
+        query.status = { $in: ["Confirmed", "Approved", "Paid"] };
+      } else {
+        if (
+          !["Pending", "Paid"].includes(booking.status) &&
+          booking.status !== status
+        ) {
+          res
+            .status(400)
+            .send({ message: "This appointment cannot be updated to that status" });
+          return;
+        }
+        query.status = { $in: ["Pending", "Paid"] };
       }
     } else {
       if (status !== "Cancelled") {
@@ -870,6 +968,29 @@ app.patch(
     res.send(result);
   },
 );
+
+app.delete("/bookings/:id", verifyToken, async (req, res) => {
+  const id = req.params.id;
+  if (!ObjectId.isValid(id)) {
+    res.status(400).send({ message: "Invalid booking ID" });
+    return;
+  }
+
+  const booking = await bookings.findOne({ _id: new ObjectId(id) });
+  if (!booking) {
+    res.status(404).send({ message: "Booking not found" });
+    return;
+  }
+
+  const isOwner = booking.userId === getAuthenticatedUserId(req.user);
+  if (!isOwner) {
+    res.status(403).send({ message: "Forbidden" });
+    return;
+  }
+
+  await bookings.deleteOne({ _id: new ObjectId(id) });
+  res.send({ success: true });
+});
 
 app.post("/payment/success-verify", verifyToken, async (req, res) => {
   const { sessionId } = req.body ?? {};
